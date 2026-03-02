@@ -1,0 +1,294 @@
+"""
+manual_edge.py
+--------------
+CLI tool for manual edge and Expected Value (EV) analysis against sportsbook
+lines using the NBA Prop Projection Oracle.
+
+Usage:
+    python manual_edge.py \\
+        --player_id 203999 \\
+        --opponent_id 1610612738 \\
+        --date 2024-11-15 \\
+        --stat assists \\
+        --line 6.5 \\
+        --odds -110
+
+Interpret the output:
+    Edge > 0  →  model believes you have an advantage (printed in green)
+    Edge < 0  →  model believes the book has the edge  (printed in red)
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from datetime import date as dt_date
+
+from projection_oracle import ProjectionOracle
+
+
+# ---------------------------------------------------------------------------
+# ANSI colour helpers
+# ---------------------------------------------------------------------------
+
+_GREEN  = "\033[92m"
+_RED    = "\033[91m"
+_YELLOW = "\033[93m"
+_BOLD   = "\033[1m"
+_DIM    = "\033[2m"
+_RESET  = "\033[0m"
+
+def _colour(text: str, code: str) -> str:
+    return f"{code}{text}{_RESET}"
+
+def _green(t: str)  -> str: return _colour(t, _GREEN)
+def _red(t: str)    -> str: return _colour(t, _RED)
+def _yellow(t: str) -> str: return _colour(t, _YELLOW)
+def _bold(t: str)   -> str: return _colour(t, _BOLD)
+def _dim(t: str)    -> str: return _colour(t, _DIM)
+
+
+# ---------------------------------------------------------------------------
+# Pure math functions
+# ---------------------------------------------------------------------------
+
+def calculate_implied_probability(american_odds: int) -> float:
+    """
+    Converts American odds to the bookmaker's raw implied probability
+    (vig/juice NOT removed — this is the break-even % the book requires).
+
+    Positive odds  (e.g. +150): underdog
+        implied_prob = 100 / (odds + 100)
+
+    Negative odds  (e.g. -110): favourite
+        implied_prob = |odds| / (|odds| + 100)
+
+    Both formulas yield a value in (0, 1).
+    """
+    if american_odds == 0:
+        raise ValueError("Odds cannot be zero.")
+
+    if american_odds > 0:
+        return 100.0 / (american_odds + 100.0)
+    else:
+        abs_odds = abs(american_odds)
+        return abs_odds / (abs_odds + 100.0)
+
+
+def calculate_ev(model_prob: float, american_odds: int, wager: float = 100.0) -> float:
+    """
+    Calculates the Expected Value in dollars for a given wager.
+
+    Formula:
+        EV = (model_prob × profit_if_win) − ((1 − model_prob) × wager)
+
+    Where profit_if_win is derived from the American odds:
+        Positive: profit = wager × (odds / 100)
+        Negative: profit = wager × (100 / |odds|)
+
+    A positive EV means the bet is theoretically profitable in the long run.
+    """
+    if american_odds > 0:
+        profit_if_win = wager * (american_odds / 100.0)
+    else:
+        profit_if_win = wager * (100.0 / abs(american_odds))
+
+    ev = (model_prob * profit_if_win) - ((1.0 - model_prob) * wager)
+    return ev
+
+
+# ---------------------------------------------------------------------------
+# CLI argument parsing
+# ---------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="manual_edge",
+        description="NBA Prop Edge & EV Calculator — powered by the Projection Oracle.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Examples:\n"
+            "  python manual_edge.py --player_id 203999 --opponent_id 1610612738 \\\n"
+            "      --date 2024-11-15 --stat assists --line 6.5 --odds -110\n\n"
+            "  python manual_edge.py --player_id 203999 --opponent_id 1610612738 \\\n"
+            "      --date 2024-11-15 --stat assists --line 8 --odds +135"
+        ),
+    )
+
+    parser.add_argument(
+        "--player_id",
+        type=int,
+        required=True,
+        help="NBA player_id integer (e.g. 203999 for Nikola Jokić).",
+    )
+    parser.add_argument(
+        "--opponent_id",
+        type=int,
+        required=True,
+        help="team_id of the opposing team (e.g. 1610612738 for Boston Celtics).",
+    )
+    parser.add_argument(
+        "--date",
+        type=str,
+        default=str(dt_date.today()),
+        help="Target game date as YYYY-MM-DD (defaults to today).",
+    )
+    parser.add_argument(
+        "--stat",
+        type=str,
+        default="assists",
+        choices=["assists", "points", "rebounds"],
+        help="The prop stat category to evaluate (default: assists).",
+    )
+    parser.add_argument(
+        "--line",
+        type=float,
+        required=True,
+        help="The sportsbook's prop line (e.g. 6.5 or 8).",
+    )
+    parser.add_argument(
+        "--odds",
+        type=int,
+        required=True,
+        help="American odds as a signed integer (e.g. -110 or +135).",
+    )
+    parser.add_argument(
+        "--wager",
+        type=float,
+        default=100.0,
+        help="Hypothetical wager size in dollars (default: $100).",
+    )
+
+    return parser
+
+
+# ---------------------------------------------------------------------------
+# Output rendering
+# ---------------------------------------------------------------------------
+
+def _separator(width: int = 58) -> str:
+    return _dim("─" * width)
+
+
+def render_output(
+    player_id: int,
+    opponent_id: int,
+    date: str,
+    stat: str,
+    line: float,
+    american_odds: int,
+    wager: float,
+    oracle_result: dict,
+    implied_prob: float,
+    model_prob: float,
+    edge_pct: float,
+    ev: float,
+) -> None:
+    """Renders a clean, colour-coded terminal report."""
+
+    col_value = _green if edge_pct > 0 else _red
+    edge_label = "✅  POSITIVE EDGE" if edge_pct > 0 else "❌  NEGATIVE EDGE"
+
+    odds_sign = "+" if american_odds > 0 else ""
+    line_str  = f"{'Over' if line % 1 != 0 else 'Over'} {line}"
+
+    print()
+    print(_separator())
+    print(_bold(f"  NBA PROP EDGE CALCULATOR"))
+    print(_separator())
+    print(f"  Player ID   : {_bold(str(player_id))}")
+    print(f"  Opponent ID : {opponent_id}")
+    print(f"  Date        : {date}")
+    print(f"  Prop        : {_bold(stat.capitalize())} — {_bold(line_str)}")
+    print(f"  Book Odds   : {_bold(f'{odds_sign}{american_odds}')}")
+    print(_separator())
+
+    # Oracle model details
+    print(f"\n  {_bold('MODEL OUTPUT')}")
+    print(f"  Base Projection   : {oracle_result['base_projection']:.2f} {stat}")
+    print(f"  Mean  (10k sims)  : {oracle_result['mean_projection']:.2f}")
+    print(f"  Median (10k sims) : {oracle_result['median_projection']:.2f}")
+    print(f"  Sim Std Dev       : ± {oracle_result['simulation_std']:.3f}")
+
+    print(f"\n  {_bold('PROBABILITY BREAKDOWN')}")
+    print(f"  Book Implied Prob : {implied_prob * 100:.2f}%")
+    print(f"  Model True Prob   : {col_value(f'{model_prob * 100:.2f}%')}")
+
+    print(f"\n  {_bold('EDGE & VALUE')}")
+    edge_str = f"{edge_pct * 100:+.2f}%"
+    ev_str   = f"${ev:+.2f} per ${wager:.0f} wagered"
+    print(f"  Edge              : {col_value(_bold(edge_str))}")
+    print(f"  Expected Value    : {col_value(_bold(ev_str))}")
+
+    print()
+    print(_separator())
+    print(f"  {col_value(_bold(edge_label))}")
+    print(_separator())
+    print()
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    parser = build_parser()
+    args   = parser.parse_args()
+
+    # ---- Validate date format ----
+    try:
+        dt_date.fromisoformat(args.date)
+    except ValueError:
+        parser.error(f"Invalid date format '{args.date}'. Use YYYY-MM-DD.")
+
+    # ---- Validate odds ----
+    if args.odds == 0:
+        parser.error("--odds cannot be zero.")
+
+    print(_dim("\n  Initializing Projection Oracle…"))
+
+    try:
+        oracle = ProjectionOracle()
+    except FileNotFoundError as e:
+        print(_red(f"\n  [ERROR] {e}\n"))
+        sys.exit(1)
+
+    print(_dim("  Querying feature store and running Monte Carlo simulation…\n"))
+
+    try:
+        oracle_result = oracle.get_prob_over_line(
+            player_id=args.player_id,
+            date=args.date,
+            opponent_id=args.opponent_id,
+            stat=args.stat,
+            line=args.line,
+        )
+    except ValueError as e:
+        print(_red(f"\n  [ERROR] {e}\n"))
+        sys.exit(1)
+
+    # ---- Core math ----
+    model_prob    = oracle_result["prob_over"]
+    implied_prob  = calculate_implied_probability(args.odds)
+    edge_pct      = model_prob - implied_prob
+    ev            = calculate_ev(model_prob, args.odds, wager=args.wager)
+
+    # ---- Render ----
+    render_output(
+        player_id=args.player_id,
+        opponent_id=args.opponent_id,
+        date=args.date,
+        stat=args.stat,
+        line=args.line,
+        american_odds=args.odds,
+        wager=args.wager,
+        oracle_result=oracle_result,
+        implied_prob=implied_prob,
+        model_prob=model_prob,
+        edge_pct=edge_pct,
+        ev=ev,
+    )
+
+
+if __name__ == "__main__":
+    main()
