@@ -24,6 +24,9 @@ import argparse
 import sys
 from datetime import date as dt_date
 
+from sqlalchemy import create_engine, text
+
+from db import DATABASE_URL
 from projection_oracle import ProjectionOracle
 
 
@@ -116,16 +119,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser.add_argument(
-        "--player_id",
-        type=int,
+        "--player",
+        type=str,
         required=True,
-        help="NBA player_id integer (e.g. 203999 for Nikola Jokić).",
+        help="Player name (e.g. 'Derrick White' or 'Jokic'). Case-insensitive partial match.",
     )
     parser.add_argument(
-        "--opponent_id",
-        type=int,
+        "--opponent",
+        type=str,
         required=True,
-        help="team_id of the opposing team (e.g. 1610612738 for Boston Celtics).",
+        help="Opposing team abbreviation (e.g. 'BOS' or 'NYK').",
     )
     parser.add_argument(
         "--date",
@@ -171,8 +174,8 @@ def _separator(width: int = 58) -> str:
 
 
 def render_output(
-    player_id: int,
-    opponent_id: int,
+    player_name: str,
+    opponent_name: str,
     date: str,
     stat: str,
     line: float,
@@ -196,8 +199,8 @@ def render_output(
     print(_separator())
     print(_bold(f"  NBA PROP EDGE CALCULATOR"))
     print(_separator())
-    print(f"  Player ID   : {_bold(str(player_id))}")
-    print(f"  Opponent ID : {opponent_id}")
+    print(f"  Player      : {_bold(player_name)}")
+    print(f"  Opponent    : {opponent_name}")
     print(f"  Date        : {date}")
     print(f"  Prop        : {_bold(stat.capitalize())} — {_bold(line_str)}")
     print(f"  Book Odds   : {_bold(f'{odds_sign}{american_odds}')}")
@@ -228,6 +231,68 @@ def render_output(
 
 
 # ---------------------------------------------------------------------------
+# Name Resolution
+# ---------------------------------------------------------------------------
+
+def resolve_names(player_query: str, opp_query: str) -> tuple[int, str, int, str]:
+    """
+    Look up player_id and team_id based on string inputs.
+    Returns (player_id, full_player_name, team_id, full_team_abbr).
+    Exits if no match or highly ambiguous match found.
+    """
+    engine = create_engine(DATABASE_URL)
+    with engine.connect() as conn:
+        # Resolve Player
+        p_q = text("""
+            SELECT player_id, player_name, COUNT(*) as games
+            FROM fact_player_logs
+            WHERE player_name ILIKE :name
+            GROUP BY player_id, player_name
+            ORDER BY games DESC
+            LIMIT 5
+        """)
+        p_res = conn.execute(p_q, {"name": f"%{player_query}%"}).fetchall()
+        
+        if not p_res:
+            print(_red(f"\n  [ERROR] No player found matching '{player_query}'."))
+            sys.exit(1)
+            
+        # If multiple matches, warn but take the most common one (most games played)
+        if len(p_res) > 1 and p_res[0][1].lower() != player_query.lower():
+            print(_yellow(f"\n  [WARN] Multiple players found for '{player_query}'. Using {p_res[0][1]}."))
+            
+        player_id, full_player_name, _ = p_res[0]
+        
+        # Resolve Team
+        t_q = text("""
+            SELECT DISTINCT team_id, split_part(matchup, ' ', 1) as abbr
+            FROM fact_player_logs
+            WHERE matchup ILIKE :opp
+            LIMIT 10
+        """)
+        # We search for the pattern exactly matching the abbreviation if possible
+        t_res = conn.execute(t_q, {"opp": f"%{opp_query}"}).fetchall()
+        
+        team_id = None
+        full_team_abbr = opp_query.upper()
+        for t_id, abbr in t_res:
+            if abbr == full_team_abbr:
+                team_id = t_id
+                break
+                
+        if not team_id:
+            # Fallback fuzzy match
+            t_res_fuzzy = conn.execute(text(
+                "SELECT team_id FROM fact_player_logs WHERE matchup ILIKE :opp LIMIT 1"
+            ), {"opp": f"%{opp_query}%"}).fetchone()
+            if not t_res_fuzzy:
+                print(_red(f"\n  [ERROR] No team found matching '{opp_query}'."))
+                sys.exit(1)
+            team_id = t_res_fuzzy[0]
+
+    return player_id, full_player_name, team_id, full_team_abbr
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -245,7 +310,10 @@ def main() -> None:
     if args.odds == 0:
         parser.error("--odds cannot be zero.")
 
-    print(_dim("\n  Initializing Projection Oracle…"))
+    print(_dim("\n  Resolving names..."))
+    player_id, player_name, opponent_id, opponent_name = resolve_names(args.player, args.opponent)
+
+    print(_dim("  Initializing Projection Oracle…"))
 
     try:
         oracle = ProjectionOracle()
@@ -257,9 +325,9 @@ def main() -> None:
 
     try:
         oracle_result = oracle.get_prob_over_line(
-            player_id=args.player_id,
+            player_id=player_id,
             date=args.date,
-            opponent_id=args.opponent_id,
+            opponent_id=opponent_id,
             stat=args.stat,
             line=args.line,
         )
@@ -275,8 +343,8 @@ def main() -> None:
 
     # ---- Render ----
     render_output(
-        player_id=args.player_id,
-        opponent_id=args.opponent_id,
+        player_name=player_name,
+        opponent_name=opponent_name,
         date=args.date,
         stat=args.stat,
         line=args.line,

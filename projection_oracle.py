@@ -277,7 +277,7 @@ class ProjectionOracle:
         row = self._fetch_latest_features(player_id, date, opponent_id)
 
         # ---- Step 1: Minutes projection ----
-        minutes_input = pd.DataFrame([row[MINUTES_FEATURES]])
+        minutes_input = pd.DataFrame([row[MINUTES_FEATURES]], dtype=float)
         projected_minutes = float(
             np.clip(self.minutes_model.predict(minutes_input)[0], a_min=0, a_max=None)
         )
@@ -285,7 +285,7 @@ class ProjectionOracle:
         # ---- Step 2: Assists-per-minute projection ----
         # Patch rest_days from current date context rather than stale last-game value
         rate_row = row[RATE_FEATURES].copy()
-        rate_input = pd.DataFrame([rate_row])
+        rate_input = pd.DataFrame([rate_row], dtype=float)
         projected_ast_per_min = float(
             np.clip(self.rate_model.predict(rate_input)[0], a_min=0, a_max=None)
         )
@@ -369,11 +369,11 @@ class ProjectionOracle:
 
         # Resolve base projection
         if stat == "assists":
-            minutes_input = pd.DataFrame([row[MINUTES_FEATURES]])
+            minutes_input = pd.DataFrame([row[MINUTES_FEATURES]], dtype=float)
             proj_min = float(
                 np.clip(self.minutes_model.predict(minutes_input)[0], 0, None)
             )
-            rate_input = pd.DataFrame([row[RATE_FEATURES]])
+            rate_input = pd.DataFrame([row[RATE_FEATURES]], dtype=float)
             proj_rate = float(
                 np.clip(self.rate_model.predict(rate_input)[0], 0, None)
             )

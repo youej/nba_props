@@ -142,6 +142,9 @@ class FeatureEngineer:
             .str.extract(MATCHUP_OPPONENT_PATTERN, expand=False)
         )
 
+        # ---- Append dummy "Next Game" rows for live inference ----
+        df = self._append_next_game_rows(df)
+
         # ---- Derive position from player_name as a placeholder ----
         # NOTE: The `fact_player_logs` schema does not include a position column.
         # For DvP to be meaningful you should join an external player-position lookup.
@@ -172,6 +175,34 @@ class FeatureEngineer:
                 "Create a player_positions table (player_id, position) for accurate DvP metrics."
             )
             return pd.Series("UNKNOWN", index=player_id_series.index)
+
+    def _append_next_game_rows(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Finds the most recent game for every player and appends a 'dummy' row
+        dated one day later. This row will have NaN for all box score stats.
+        When the .shift(1) rolling features are computed locally, they will roll
+        the player's actual latest stats onto this dummy row. 
+        This is what the ProjectionOracle queries for live daily inference!
+        """
+        # Get the latest row per player
+        idx = df.groupby("player_id")["game_date"].idxmax()
+        latest_games = df.loc[idx].copy()
+
+        # Advance the date by 1 day to represent "Next Game"
+        latest_games["game_date"] = latest_games["game_date"] + pd.Timedelta(days=1)
+
+        # Nullify all stats (we don't know the future)
+        stat_cols = ["min", "pts", "ast", "reb", "tov", "stl", "blk", 
+                     "fgm", "fga", "fg_pct", "fg3m", "fg3a", "fg3_pct", 
+                     "ftm", "fta", "ft_pct", "usage_rate", "matchup", "wl"]
+        for col in stat_cols:
+            if col in latest_games.columns:
+                latest_games[col] = np.nan
+
+        # Append to the main dataframe
+        df_extended = pd.concat([df, latest_games], ignore_index=True)
+        # Re-sort to maintain strict chronological order per player
+        return df_extended.sort_values(["player_id", "game_date"]).reset_index(drop=True)
 
     # ------------------------------------------------------------------
     # 2. Rolling Production Metrics
@@ -384,15 +415,26 @@ class FeatureEngineer:
 
         # --- Drop rows with NaN from rolling windows ---
         # The mandatory shift(1) creates NaN for a player's first game(s).
-        # Rolling windows with min_periods=window introduce additional NaNs
-        # until enough history is accumulated.
+        # Rolling windows with min_periods=window introduce additional NaNs.
+        # CRITICAL: We only drop rows missing the *engineered features*, not raw stats.
+        # The dummy "Next Game" projection rows have NaN for raw stats (pts, ast)
+        # but valid rolling features. 
         initial_rows = len(df)
-        df = df.dropna().reset_index(drop=True)
+        
+        # Subset of columns that must not be NaN (the features the model uses)
+        feature_cols = [
+            "min_ewma_short", "ast_ewma_short", "ast_var_15g", 
+            "usage_rate_ewma_short", "rest_days"
+        ]
+        
+        # Only drop rows if they are missing the core rolling features
+        df = df.dropna(subset=feature_cols).reset_index(drop=True)
+        
         dropped = initial_rows - len(df)
         print(
-            f"\n  Dropped {dropped:,} rows with NaN values "
+            f"\n  Dropped {dropped:,} rows lacking sufficient history for features "
             f"({dropped / initial_rows:.1%} of total). "
-            f"{len(df):,} rows remain."
+            f"{len(df):,} rows remain (including live inference rows)."
         )
 
         # --- Persist to feature_store table ---
