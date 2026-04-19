@@ -161,6 +161,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=100.0,
         help="Hypothetical wager size in dollars (default: $100).",
     )
+    parser.add_argument(
+        "--ruled_out",
+        type=str,
+        nargs="*",
+        default=[],
+        help=(
+            "Player names who are ruled out for this game. "
+            "E.g. --ruled_out 'Jayson Tatum' 'Kristaps Porzingis'"
+        ),
+    )
 
     return parser
 
@@ -292,6 +302,50 @@ def resolve_names(player_query: str, opp_query: str) -> tuple[int, str, int, str
 
     return player_id, full_player_name, team_id, full_team_abbr
 
+
+def resolve_ruled_out_ids(names: list[str]) -> list[tuple[int, str, float]]:
+    """
+    Resolves a list of player names to (player_id, player_name, usage_rate_ewma_long).
+    Prints warnings for unresolved names.
+    """
+    if not names:
+        return []
+
+    engine = create_engine(DATABASE_URL)
+    results = []
+
+    with engine.connect() as conn:
+        for name in names:
+            q = text("""
+                SELECT player_id, player_name, COUNT(*) as games
+                FROM fact_player_logs
+                WHERE player_name ILIKE :name
+                GROUP BY player_id, player_name
+                ORDER BY games DESC
+                LIMIT 1
+            """)
+            row = conn.execute(q, {"name": f"%{name.strip()}%"}).fetchone()
+            if not row:
+                print(_yellow(f"  [WARN] Ruled-out player '{name}' not found. Skipping."))
+                continue
+
+            pid, pname = row[0], row[1]
+
+            # Fetch their latest usage_rate_ewma_long for display
+            usage_q = text("""
+                SELECT usage_rate_ewma_long
+                FROM feature_store
+                WHERE player_id = :pid
+                ORDER BY game_date DESC
+                LIMIT 1
+            """)
+            u_row = conn.execute(usage_q, {"pid": pid}).fetchone()
+            usage_val = float(u_row[0]) if u_row and u_row[0] else 0.0
+
+            results.append((pid, pname, usage_val))
+
+    return results
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -323,6 +377,18 @@ def main() -> None:
 
     print(_dim("  Querying feature store and running Monte Carlo simulation…\n"))
 
+    # ---- Resolve ruled-out players ----
+    ruled_out_info = resolve_ruled_out_ids(args.ruled_out)
+    ruled_out_ids = [pid for pid, _, _ in ruled_out_info]
+
+    if ruled_out_info:
+        print(_yellow("  ⚠  Ruled Out:"))
+        for pid, pname, usage in ruled_out_info:
+            print(_yellow(f"     • {pname} (usage: {usage:.3f})"))
+        total_missing = sum(u for _, _, u in ruled_out_info)
+        print(_yellow(f"     Total Missing Usage: {total_missing:.3f}"))
+        print()
+
     try:
         oracle_result = oracle.get_prob_over_line(
             player_id=player_id,
@@ -330,6 +396,7 @@ def main() -> None:
             opponent_id=opponent_id,
             stat=args.stat,
             line=args.line,
+            ruled_out_ids=ruled_out_ids if ruled_out_ids else None,
         )
     except ValueError as e:
         print(_red(f"\n  [ERROR] {e}\n"))

@@ -40,5 +40,16 @@ class FactPlayerLogs(Base):
         UniqueConstraint('game_id', 'player_id', name='uix_game_id_player_id'),
     )
 
+
+class DimPlayerPositions(Base):
+    """Dimension table mapping each player to a broad position category."""
+    __tablename__ = 'dim_player_positions'
+
+    player_id = Column(Integer, primary_key=True)
+    player_name = Column(String)
+    position = Column(String)          # Broad: 'G', 'F', 'C'
+    position_raw = Column(String)      # Raw from API: 'Guard', 'Forward-Guard', etc.
+
+
 def init_db():
     Base.metadata.create_all(engine)

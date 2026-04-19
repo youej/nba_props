@@ -5,7 +5,8 @@ Projection Oracle microservice for the NBA Prop Projection System.
 
 Loads pre-trained LightGBM models, queries the feature_store for the
 most recent player features, and runs a 10,000-iteration Monte Carlo
-simulation to produce a full distribution over projected assists.
+simulation to produce a full distribution over projected stats
+(assists, points, or rebounds).
 
 Usage:
     oracle = ProjectionOracle()
@@ -49,6 +50,7 @@ MINUTES_FEATURES = [
     "usage_rate_ewma_short",
     "usage_rate_ewma_long",
     "team_pace_10g",
+    "missing_team_usage",
 ]
 
 RATE_FEATURES = [
@@ -58,6 +60,27 @@ RATE_FEATURES = [
     "usage_rate_ewma_long",
     "rest_days",
     "dvp_ast_allowed_15g",
+    "missing_team_usage",
+]
+
+PTS_RATE_FEATURES = [
+    "pts_ewma_short",
+    "pts_ewma_long",
+    "usage_rate_ewma_short",
+    "usage_rate_ewma_long",
+    "rest_days",
+    "dvp_pts_allowed_15g",
+    "missing_team_usage",
+]
+
+REB_RATE_FEATURES = [
+    "reb_ewma_short",
+    "reb_ewma_long",
+    "usage_rate_ewma_short",
+    "usage_rate_ewma_long",
+    "rest_days",
+    "dvp_reb_allowed_15g",
+    "missing_team_usage",
 ]
 
 # Column in feature_store that carries the rolling assists variance
@@ -119,7 +142,13 @@ class ProjectionOracle:
             models_dir / "minutes_model.pkl", "MinutesModel"
         )
         self.rate_model: lgb.LGBMRegressor = self._load_model(
-            models_dir / "rate_model.pkl", "RateModel"
+            models_dir / "rate_model.pkl", "RateModel (assists)"
+        )
+        self.pts_rate_model: lgb.LGBMRegressor = self._load_model(
+            models_dir / "pts_rate_model.pkl", "PtsRateModel"
+        )
+        self.reb_rate_model: lgb.LGBMRegressor = self._load_model(
+            models_dir / "reb_rate_model.pkl", "RebRateModel"
         )
 
         # ---- Read-only database connection ----
@@ -174,7 +203,7 @@ class ProjectionOracle:
         # This allows the oracle to reflect the opponent's most recent
         # defensive form even if it post-dates the player's last game.
         dvp_query = text("""
-            SELECT dvp_ast_allowed_15g
+            SELECT dvp_ast_allowed_15g, dvp_pts_allowed_15g, dvp_reb_allowed_15g
             FROM   feature_store
             WHERE  opp_team_id = :oid
               AND  game_date   < :gdate
@@ -204,9 +233,10 @@ class ProjectionOracle:
         row = row_df.iloc[0].copy()
 
         # Patch in the fresher opponent DvP if available
-        if not dvp_df.empty and not pd.isna(dvp_df.iloc[0]["dvp_ast_allowed_15g"]):
-            fresh_dvp = dvp_df.iloc[0]["dvp_ast_allowed_15g"]
-            row["dvp_ast_allowed_15g"] = fresh_dvp
+        if not dvp_df.empty:
+            for col in ["dvp_ast_allowed_15g", "dvp_pts_allowed_15g", "dvp_reb_allowed_15g"]:
+                if col in dvp_df.columns and not pd.isna(dvp_df.iloc[0].get(col)):
+                    row[col] = dvp_df.iloc[0][col]
 
         return row
 
@@ -328,6 +358,37 @@ class ProjectionOracle:
         "rebounds": "reb_var_15g",
     }
 
+    def compute_missing_usage(
+        self, ruled_out_ids: list[int], date: str
+    ) -> float:
+        """
+        Sums the usage_rate_ewma_long of each ruled-out player by querying
+        their latest feature_store row before `date`.
+
+        Returns 0.0 if the list is empty or none of the players are found.
+        """
+        if not ruled_out_ids:
+            return 0.0
+
+        total = 0.0
+        with self.engine.connect() as conn:
+            for pid in ruled_out_ids:
+                query = text("""
+                    SELECT usage_rate_ewma_long
+                    FROM   feature_store
+                    WHERE  player_id = :pid
+                      AND  game_date < :gdate
+                    ORDER  BY game_date DESC
+                    LIMIT  1
+                """)
+                result = conn.execute(
+                    query, {"pid": pid, "gdate": date}
+                ).fetchone()
+                if result and result[0] is not None:
+                    total += float(result[0])
+
+        return total
+
     def get_prob_over_line(
         self,
         player_id: int,
@@ -335,19 +396,19 @@ class ProjectionOracle:
         opponent_id: int,
         stat: str,
         line: float,
+        ruled_out_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         """
         Returns the Monte Carlo probability that `stat` exceeds `line` for the
         given player in the given game context.
 
-        Supports stat = 'assists' (full pipeline). For 'points' and 'rebounds'
-        the base_projection field from feature_store (EWMA) is used as the
-        simulation mean when dedicated models have not yet been trained.
-
         Parameters
         ----------
         stat : One of 'assists', 'points', 'rebounds'.
         line : The sportsbook prop line (may be fractional, e.g. 6.5).
+        ruled_out_ids : Optional list of player_ids who are ruled out.
+                        Their usage_rate_ewma_long will be summed and
+                        override the missing_team_usage feature.
 
         Returns
         -------
@@ -367,26 +428,36 @@ class ProjectionOracle:
 
         row = self._fetch_latest_features(player_id, date, opponent_id)
 
-        # Resolve base projection
-        if stat == "assists":
-            minutes_input = pd.DataFrame([row[MINUTES_FEATURES]], dtype=float)
-            proj_min = float(
-                np.clip(self.minutes_model.predict(minutes_input)[0], 0, None)
+        # Live override: recompute missing_team_usage from ruled-out list
+        if ruled_out_ids:
+            row["missing_team_usage"] = self.compute_missing_usage(
+                ruled_out_ids, date
             )
+
+        # All three stats share the minutes projection
+        minutes_input = pd.DataFrame([row[MINUTES_FEATURES]], dtype=float)
+        proj_min = float(
+            np.clip(self.minutes_model.predict(minutes_input)[0], 0, None)
+        )
+
+        # Resolve rate projection via the stat-specific model
+        if stat == "assists":
             rate_input = pd.DataFrame([row[RATE_FEATURES]], dtype=float)
             proj_rate = float(
                 np.clip(self.rate_model.predict(rate_input)[0], 0, None)
             )
-            base = proj_min * proj_rate
-        else:
-            # Fallback: use the player's EWMA as the base estimate
-            # Explicit mapping: stat name → feature_store column prefix
-            _STAT_EWMA_COL = {
-                "points":   "pts_ewma_short",
-                "rebounds": "reb_ewma_short",
-            }
-            ewma_col = _STAT_EWMA_COL[stat]
-            base = float(row[ewma_col])
+        elif stat == "points":
+            rate_input = pd.DataFrame([row[PTS_RATE_FEATURES]], dtype=float)
+            proj_rate = float(
+                np.clip(self.pts_rate_model.predict(rate_input)[0], 0, None)
+            )
+        elif stat == "rebounds":
+            rate_input = pd.DataFrame([row[REB_RATE_FEATURES]], dtype=float)
+            proj_rate = float(
+                np.clip(self.reb_rate_model.predict(rate_input)[0], 0, None)
+            )
+
+        base = proj_min * proj_rate
 
         var_col = self._STAT_VARIANCE_COL[stat]
         variance = float(row.get(var_col, 0.0) or 0.0)

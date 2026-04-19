@@ -1,6 +1,6 @@
 import math
 import pandas as pd
-from db import init_db, engine, FactPlayerLogs
+from db import init_db, engine, FactPlayerLogs, DimPlayerPositions
 from nba_client import NBAClient
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import sessionmaker
@@ -46,6 +46,43 @@ def upsert_dataframe(df: pd.DataFrame):
     finally:
         session.close()
 
+
+def upsert_positions(df: pd.DataFrame):
+    """
+    Upserts player positions into dim_player_positions.
+    ON CONFLICT (player_id) DO UPDATE so positions stay current across seasons.
+    """
+    if df.empty:
+        print("No position data to insert.")
+        return
+
+    Session = sessionmaker(bind=engine)
+    session = Session()
+
+    records = df[["player_id", "player_name", "position", "position_raw"]].to_dict(orient="records")
+
+    stmt = insert(DimPlayerPositions).values(records)
+    on_conflict_stmt = stmt.on_conflict_do_update(
+        index_elements=["player_id"],
+        set_={
+            "player_name": stmt.excluded.player_name,
+            "position": stmt.excluded.position,
+            "position_raw": stmt.excluded.position_raw,
+        },
+    )
+
+    try:
+        session.execute(on_conflict_stmt)
+        session.commit()
+        print(f"Successfully upserted {len(records)} player positions.")
+    except Exception as e:
+        session.rollback()
+        print(f"Position insertion failed: {e}")
+        raise
+    finally:
+        session.close()
+
+
 def main():
     print("Initializing Database...")
     init_db()
@@ -59,8 +96,14 @@ def main():
 
     print("Upserting data into the database...")
     upsert_dataframe(df)
+
+    print("\nFetching player positions...")
+    positions_df = client.fetch_player_positions()
+
+    print("Upserting positions into the database...")
+    upsert_positions(positions_df)
     
-    print("Ingestion pipeline finished successfully!")
+    print("\nIngestion pipeline finished successfully!")
 
 if __name__ == "__main__":
     main()

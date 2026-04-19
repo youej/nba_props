@@ -3,9 +3,11 @@ model_trainer.py
 ----------------
 LightGBM training pipeline for the NBA Prop Projection System.
 
-Trains two models from the `feature_store` table:
-  - Model A: Minutes Model (Quantile Regression, alpha=0.5)
-  - Model B: Rate Model   (Poisson Regression for assists_per_minute)
+Trains four models from the `feature_store` table:
+  - Model A: Minutes Model      (Quantile Regression, alpha=0.5)
+  - Model B: Assists Rate Model  (Poisson Regression for assists_per_minute)
+  - Model C: Points Rate Model   (Poisson Regression for points_per_minute)
+  - Model D: Rebounds Rate Model  (Poisson Regression for rebounds_per_minute)
 
 All data splits are strictly chronological to prevent time-leakage.
 """
@@ -46,6 +48,7 @@ MINUTES_FEATURES = [
     "usage_rate_ewma_short", # 10-game EWMA usage rate
     "usage_rate_ewma_long",  # 20-game EWMA usage rate
     "team_pace_10g",
+    "missing_team_usage",    # WOWY — sum of absent teammates' usage
 ]
 
 RATE_FEATURES = [
@@ -55,10 +58,33 @@ RATE_FEATURES = [
     "usage_rate_ewma_long",
     "rest_days",
     "dvp_ast_allowed_15g",            # Opponent DvP — assists allowed
+    "missing_team_usage",             # WOWY — sum of absent teammates' usage
 ]
 
-MINUTES_TARGET = "min"
-RATE_TARGET    = "assists_per_minute"
+PTS_RATE_FEATURES = [
+    "pts_ewma_short",                 # 10-game EWMA points
+    "pts_ewma_long",                  # 20-game EWMA points
+    "usage_rate_ewma_short",
+    "usage_rate_ewma_long",
+    "rest_days",
+    "dvp_pts_allowed_15g",            # Opponent DvP — points allowed
+    "missing_team_usage",             # WOWY — sum of absent teammates' usage
+]
+
+REB_RATE_FEATURES = [
+    "reb_ewma_short",                 # 10-game EWMA rebounds
+    "reb_ewma_long",                  # 20-game EWMA rebounds
+    "usage_rate_ewma_short",
+    "usage_rate_ewma_long",
+    "rest_days",
+    "dvp_reb_allowed_15g",            # Opponent DvP — rebounds allowed
+    "missing_team_usage",             # WOWY — sum of absent teammates' usage
+]
+
+MINUTES_TARGET   = "min"
+RATE_TARGET      = "assists_per_minute"
+PTS_RATE_TARGET  = "points_per_minute"
+REB_RATE_TARGET  = "rebounds_per_minute"
 
 
 # ---------------------------------------------------------------------------
@@ -134,8 +160,8 @@ class SplitData:
 class ModelTrainer:
     """
     Loads the feature store, performs chronological train/val/test splits,
-    trains Model A (minutes, quantile) and Model B (assists/min, Poisson),
-    evaluates each, and persists the trained models to disk.
+    trains Model A (minutes), Model B (assists/min), Model C (points/min),
+    and Model D (rebounds/min), evaluates each, and persists to disk.
     """
 
     def __init__(
@@ -147,8 +173,10 @@ class ModelTrainer:
         self.validate_end = pd.Timestamp(validate_end)
         self.engine       = engine
 
-        self.minutes_model: lgb.LGBMRegressor | None = None
-        self.rate_model:    lgb.LGBMRegressor | None = None
+        self.minutes_model:   lgb.LGBMRegressor | None = None
+        self.rate_model:      lgb.LGBMRegressor | None = None
+        self.pts_rate_model:  lgb.LGBMRegressor | None = None
+        self.reb_rate_model:  lgb.LGBMRegressor | None = None
 
     # ------------------------------------------------------------------
     # 1. Data Loading
@@ -177,6 +205,18 @@ class ModelTrainer:
         """
         df = df.copy()
         df[RATE_TARGET] = df["ast"] / df["min"].clip(lower=1)
+        return df
+
+    def _engineer_pts_rate_target(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Computes points_per_minute = pts / min."""
+        df = df.copy()
+        df[PTS_RATE_TARGET] = df["pts"] / df["min"].clip(lower=1)
+        return df
+
+    def _engineer_reb_rate_target(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Computes rebounds_per_minute = reb / min."""
+        df = df.copy()
+        df[REB_RATE_TARGET] = df["reb"] / df["min"].clip(lower=1)
         return df
 
     # ------------------------------------------------------------------
@@ -350,31 +390,78 @@ class ModelTrainer:
         self.rate_model = model
         return model
 
+    def train_pts_rate_model(self, df: pd.DataFrame) -> lgb.LGBMRegressor:
+        """
+        Model C — Poisson Regression for points_per_minute.
+        """
+        print("\n" + "=" * 60)
+        print("Model C: Points Rate Model (Poisson Regression — pts/min)")
+        print("=" * 60)
+
+        df = self._engineer_pts_rate_target(df)
+
+        required = PTS_RATE_FEATURES + [PTS_RATE_TARGET, "game_date"]
+        model_df = df[required].dropna()
+        model_df = model_df[model_df[PTS_RATE_TARGET] >= 0].copy()
+        model_df[PTS_RATE_TARGET] = model_df[PTS_RATE_TARGET].clip(lower=1e-6)
+
+        print(f"  Rows after dropping NaN and clipping: {len(model_df):,}")
+
+        splits = self._chronological_split(model_df, PTS_RATE_FEATURES, PTS_RATE_TARGET)
+        model  = self._train_lgbm(RATE_LGBM_PARAMS, splits, "PtsRateModel")
+
+        self._evaluate(model, splits, PTS_RATE_TARGET, "PtsRateModel")
+        self.pts_rate_model = model
+        return model
+
+    def train_reb_rate_model(self, df: pd.DataFrame) -> lgb.LGBMRegressor:
+        """
+        Model D — Poisson Regression for rebounds_per_minute.
+        """
+        print("\n" + "=" * 60)
+        print("Model D: Rebounds Rate Model (Poisson Regression — reb/min)")
+        print("=" * 60)
+
+        df = self._engineer_reb_rate_target(df)
+
+        required = REB_RATE_FEATURES + [REB_RATE_TARGET, "game_date"]
+        model_df = df[required].dropna()
+        model_df = model_df[model_df[REB_RATE_TARGET] >= 0].copy()
+        model_df[REB_RATE_TARGET] = model_df[REB_RATE_TARGET].clip(lower=1e-6)
+
+        print(f"  Rows after dropping NaN and clipping: {len(model_df):,}")
+
+        splits = self._chronological_split(model_df, REB_RATE_FEATURES, REB_RATE_TARGET)
+        model  = self._train_lgbm(RATE_LGBM_PARAMS, splits, "RebRateModel")
+
+        self._evaluate(model, splits, REB_RATE_TARGET, "RebRateModel")
+        self.reb_rate_model = model
+        return model
+
     def save_models(self):
         """
         Persists trained models using two complementary strategies:
           1. joblib  (.pkl) — for loading inside Python via joblib.load()
           2. LightGBM native (.txt) — for loading via lgb.Booster(model_file=...) or Oracle service
         """
-        if self.minutes_model is None or self.rate_model is None:
-            raise RuntimeError(
-                "Both models must be trained before saving. "
-                "Call train_minutes_model() and train_rate_model() first."
-            )
+        models = {
+            "MinutesModel":  (self.minutes_model,   "minutes_model"),
+            "RateModel":     (self.rate_model,       "rate_model"),
+            "PtsRateModel":  (self.pts_rate_model,   "pts_rate_model"),
+            "RebRateModel":  (self.reb_rate_model,   "reb_rate_model"),
+        }
 
-        # ---- Minutes Model ----
-        min_pkl  = MODELS_DIR / "minutes_model.pkl"
-        min_txt  = MODELS_DIR / "minutes_model.txt"
-        joblib.dump(self.minutes_model, min_pkl)
-        self.minutes_model.booster_.save_model(str(min_txt))
-        print(f"\n  Saved MinutesModel → {min_pkl} | {min_txt}")
-
-        # ---- Rate Model ----
-        rate_pkl = MODELS_DIR / "rate_model.pkl"
-        rate_txt = MODELS_DIR / "rate_model.txt"
-        joblib.dump(self.rate_model, rate_pkl)
-        self.rate_model.booster_.save_model(str(rate_txt))
-        print(f"  Saved RateModel    → {rate_pkl} | {rate_txt}")
+        for label, (model, filename) in models.items():
+            if model is None:
+                raise RuntimeError(
+                    f"{label} has not been trained. "
+                    "Train all models before saving."
+                )
+            pkl_path = MODELS_DIR / f"{filename}.pkl"
+            txt_path = MODELS_DIR / f"{filename}.txt"
+            joblib.dump(model, pkl_path)
+            model.booster_.save_model(str(txt_path))
+            print(f"  Saved {label:16s} → {pkl_path} | {txt_path}")
 
     @classmethod
     def load_minutes_model(cls) -> lgb.LGBMRegressor:
@@ -383,20 +470,34 @@ class ModelTrainer:
 
     @classmethod
     def load_rate_model(cls) -> lgb.LGBMRegressor:
-        """Loads the Rate Model from disk (joblib format)."""
+        """Loads the Assists Rate Model from disk (joblib format)."""
         return joblib.load(MODELS_DIR / "rate_model.pkl")
+
+    @classmethod
+    def load_pts_rate_model(cls) -> lgb.LGBMRegressor:
+        """Loads the Points Rate Model from disk (joblib format)."""
+        return joblib.load(MODELS_DIR / "pts_rate_model.pkl")
+
+    @classmethod
+    def load_reb_rate_model(cls) -> lgb.LGBMRegressor:
+        """Loads the Rebounds Rate Model from disk (joblib format)."""
+        return joblib.load(MODELS_DIR / "reb_rate_model.pkl")
 
     def run(self):
         """
         Full training run:
           1. Load feature store
           2. Train Model A (minutes, quantile)
-          3. Train Model B (rate, Poisson)
-          4. Save both models to disk
+          3. Train Model B (assists rate, Poisson)
+          4. Train Model C (points rate, Poisson)
+          5. Train Model D (rebounds rate, Poisson)
+          6. Save all models to disk
         """
         df = self.load_feature_store()
         self.train_minutes_model(df)
         self.train_rate_model(df)
+        self.train_pts_rate_model(df)
+        self.train_reb_rate_model(df)
         self.save_models()
         print("\n✓ Training complete. Models saved to:", MODELS_DIR.resolve())
 

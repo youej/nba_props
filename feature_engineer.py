@@ -90,8 +90,9 @@ class FeatureEngineer:
     def load_raw_data(self) -> pd.DataFrame:
         """
         Loads all rows from fact_player_logs.
-        Derives `usage_rate` (a proxy: tov-adjusted shot share per minute)
-        and extracts the opponent team abbreviation from the `matchup` column.
+        Derives `usage_rate`, parses the opponent abbreviation,
+        resolves `opp_team_id` early (needed by both pace and DvP),
+        and joins player positions from `dim_player_positions`.
         """
         query = text("""
             SELECT
@@ -142,14 +143,14 @@ class FeatureEngineer:
             .str.extract(MATCHUP_OPPONENT_PATTERN, expand=False)
         )
 
+        # ---- Resolve opp_team_id early (used by both pace and DvP) ----
+        abbr_to_team_id = self._build_abbr_to_team_id_map(df)
+        df["opp_team_id"] = df["opp_abbr"].map(abbr_to_team_id)
+
         # ---- Append dummy "Next Game" rows for live inference ----
         df = self._append_next_game_rows(df)
 
-        # ---- Derive position from player_name as a placeholder ----
-        # NOTE: The `fact_player_logs` schema does not include a position column.
-        # For DvP to be meaningful you should join an external player-position lookup.
-        # Here we load it from the `player_positions` table if it exists, otherwise
-        # create a dummy 'UNKNOWN' column so the pipeline still runs end-to-end.
+        # ---- Join player positions from dim_player_positions ----
         df["position"] = self._load_positions(df["player_id"])
 
         self.df = df
@@ -158,21 +159,24 @@ class FeatureEngineer:
 
     def _load_positions(self, player_id_series: pd.Series) -> pd.Series:
         """
-        Attempts to load player positions from a `player_positions` table.
-        Falls back to 'UNKNOWN' if the table does not exist.
-        Schema expected: player_id (int), position (str, e.g. 'G', 'F', 'C').
+        Loads player positions from `dim_player_positions`.
+        Falls back to 'UNKNOWN' for players not in the table or if the table
+        does not yet exist (e.g. first run before ingestion).
         """
         try:
-            query = text("SELECT player_id, position FROM player_positions")
+            query = text("SELECT player_id, position FROM dim_player_positions")
             with self.engine.connect() as conn:
                 pos_df = pd.read_sql(query, conn)
             pos_map = pos_df.set_index("player_id")["position"].to_dict()
-            return player_id_series.map(pos_map).fillna("UNKNOWN")
+            mapped = player_id_series.map(pos_map).fillna("UNKNOWN")
+            known = (mapped != "UNKNOWN").sum()
+            print(f"  Loaded positions for {known:,}/{len(mapped):,} rows from dim_player_positions.")
+            return mapped
         except Exception:
             print(
-                "  [WARN] `player_positions` table not found. "
+                "  [WARN] `dim_player_positions` table not found. "
                 "DvP grouping will use 'UNKNOWN' as position. "
-                "Create a player_positions table (player_id, position) for accurate DvP metrics."
+                "Run main.py to ingest player positions first."
             )
             return pd.Series("UNKNOWN", index=player_id_series.index)
 
@@ -269,15 +273,16 @@ class FeatureEngineer:
 
     def add_team_pace(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Calculates a {PACE_WINDOW}-game rolling average of (FGA + TOV) per team,
-        used as a proxy for team pace. Shifted by 1 per game to avoid lookahead.
+        Calculates symmetric game pace:
+          1. Trailing {PACE_WINDOW}-game rolling pace for the player's OWN team.
+          2. Trailing {PACE_WINDOW}-game rolling pace for the OPPONENT team.
+          3. expected_game_pace = (team_pace + opp_pace) / 2
 
-        Since multiple players share the same game, we:
-        1. Aggregate FGA + TOV per team per game date (one row per team-game).
-        2. Compute the shifting rolling mean on that aggregated series.
-        3. Map the result back onto the player-level DataFrame via a merge.
+        Requires `opp_team_id` to already be set on df (done in load_raw_data).
         """
         df = _team_sort(df)
+        pace_col = f"team_pace_{PACE_WINDOW}g"
+        opp_pace_col = f"opp_pace_{PACE_WINDOW}g"
 
         # Step 1: Aggregate pace proxy to team-game level
         team_game = (
@@ -289,19 +294,30 @@ class FeatureEngineer:
 
         # Step 2: Rolling mean with shift(1) at team level
         team_game = team_game.sort_values(["team_id", "game_date"])
-        team_game[f"team_pace_{PACE_WINDOW}g"] = team_game.groupby("team_id")[
+        team_game[pace_col] = team_game.groupby("team_id")[
             "pace_proxy"
         ].transform(
             lambda s: _rolling_mean_shifted(s, PACE_WINDOW)
         )
 
-        # Step 3: Merge back onto player rows (many-to-one on team_id + game_date)
+        pace_lookup = team_game[["team_id", "game_date", pace_col]]
+
+        # Step 3a: Merge own-team pace
+        df = df.merge(pace_lookup, on=["team_id", "game_date"], how="left")
+
+        # Step 3b: Merge opponent pace (join pace_lookup on opp_team_id)
         df = df.merge(
-            team_game[["team_id", "game_date", f"team_pace_{PACE_WINDOW}g"]],
-            on=["team_id", "game_date"],
+            pace_lookup.rename(columns={"team_id": "opp_team_id", pace_col: opp_pace_col}),
+            on=["opp_team_id", "game_date"],
             how="left",
         )
-        print(f"  Added team_pace_{PACE_WINDOW}g.")
+
+        # Step 4: Symmetric expected game pace
+        df["expected_game_pace"] = (df[pace_col] + df[opp_pace_col]) / 2
+
+        print(
+            f"  Added {pace_col}, {opp_pace_col}, expected_game_pace."
+        )
         return df
 
     def add_dvp(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -310,28 +326,23 @@ class FeatureEngineer:
         Trailing {DVP_WINDOW}-game average of pts, ast, and reb *allowed*
         by the opponent to the player's position group.
 
+        Requires `opp_team_id` and `position` columns to already be set
+        (done in load_raw_data).
+
         Algorithm:
-        1. For each game, map the opponent abbreviation to a team_id.
-        2. Treat each player's stats as *allowed* from the opponent team's perspective.
-        3. Aggregate allowed stats at the (opp_team_id, position, game_date) level.
-        4. Compute a no-lookahead rolling mean.
-        5. Merge back onto the original player frame.
+        1. Treat each player's stats as *allowed* from the opponent's perspective.
+        2. Aggregate allowed stats at the (opp_team_id, position, game_date) level.
+        3. Compute a no-lookahead rolling mean.
+        4. Merge back onto the original player frame.
         """
-        # ---- Step 1: Build opp_abbr → team_id mapping ----
-        # We derive this from the data itself: each team has a consistent abbreviation
-        # embedded in their own matchup strings.
-        abbr_to_team_id = self._build_abbr_to_team_id_map(df)
-
         df = df.copy()
-        df["opp_team_id"] = df["opp_abbr"].map(abbr_to_team_id)
 
-        # ---- Step 2: Build the "allowed stats" view ----
-        # Each row is: the opponent (opp_team_id) allowed pts/ast/reb to a given position
+        # ---- Step 1: Build the "allowed stats" view ----
         allowed = df[["game_date", "opp_team_id", "position", "pts", "ast", "reb"]].copy()
         allowed = allowed.dropna(subset=["opp_team_id"])
         allowed["opp_team_id"] = allowed["opp_team_id"].astype(int)
 
-        # ---- Step 3: Aggregate per (opp_team_id, position, game_date) ----
+        # ---- Step 2: Aggregate per (opp_team_id, position, game_date) ----
         # Use mean (per player matchup) — sum would over-count since multiple players appear
         dvp_agg = (
             allowed.groupby(["opp_team_id", "position", "game_date"], sort=True)
@@ -343,7 +354,7 @@ class FeatureEngineer:
             .reset_index()
         )
 
-        # ---- Step 4: Rolling mean with shift(1) per (opp_team_id, position) ----
+        # ---- Step 3: Rolling mean with shift(1) per (opp_team_id, position) ----
         dvp_agg = dvp_agg.sort_values(["opp_team_id", "position", "game_date"])
         for col in ["dvp_pts_allowed", "dvp_ast_allowed", "dvp_reb_allowed"]:
             out_col = f"{col}_{DVP_WINDOW}g"
@@ -356,12 +367,10 @@ class FeatureEngineer:
             columns=["dvp_pts_allowed", "dvp_ast_allowed", "dvp_reb_allowed"]
         )
 
-        # ---- Step 5: Merge back onto player-level rows ----
-        # Join on: the opponent the player *faced* == opp_team_id, position, game_date
+        # ---- Step 4: Merge back onto player-level rows ----
         df = df.merge(
             dvp_agg,
-            left_on=["opp_team_id", "position", "game_date"],
-            right_on=["opp_team_id", "position", "game_date"],
+            on=["opp_team_id", "position", "game_date"],
             how="left",
         )
 
@@ -387,6 +396,132 @@ class FeatureEngineer:
         return mapping_df.set_index("abbr")["team_id"].to_dict()
 
     # ------------------------------------------------------------------
+    # 3b. WOWY — Missing Team Usage
+    # ------------------------------------------------------------------
+
+    def add_missing_team_usage(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Game-level WOWY (With Or Without You) feature.
+
+        For each (team_id, game_date):
+        1. Define "Baseline Roster" as all players who played for the team
+           in the prior ROSTER_LOOKBACK days.
+        2. Identify who is INACTIVE (in baseline but not in this game).
+        3. Sum the shifted usage_rate_ewma_long of inactive players.
+        4. Broadcast that sum to every active player on the team.
+
+        Dummy "next-game" rows receive 0.0 (the Oracle overrides this at
+        inference time via --ruled_out).
+        """
+        ROSTER_LOOKBACK = 15  # calendar days
+
+        # Work only on real games (non-dummy rows have a valid game_id)
+        real = df[df["game_id"].notna()].copy()
+
+        if "usage_rate_ewma_long" not in real.columns:
+            print("  [WARN] usage_rate_ewma_long not found; setting missing_team_usage=0.")
+            df["missing_team_usage"] = 0.0
+            return df
+
+        # --- Step 1: Build baseline roster per (team_id, game_date) ---
+        # For every unique team-game, collect player IDs who played for that
+        # team within the prior ROSTER_LOOKBACK days.
+        team_game_dates = (
+            real[["team_id", "game_date"]]
+            .drop_duplicates()
+            .sort_values(["team_id", "game_date"])
+        )
+
+        # Build a mapping: for each player, the list of (team_id, game_date) they appeared in
+        player_appearances = (
+            real[["player_id", "team_id", "game_date"]]
+            .drop_duplicates()
+        )
+
+        # For each team-game, who actually played
+        actual_rosters = (
+            real.groupby(["team_id", "game_date"])["player_id"]
+            .apply(set)
+            .to_dict()
+        )
+
+        # Grab each player's usage_rate_ewma_long per game (already shifted)
+        player_usage = (
+            real[["player_id", "team_id", "game_date", "usage_rate_ewma_long"]]
+            .drop_duplicates(subset=["player_id", "game_date"])
+        )
+
+        # --- Step 2 & 3: Compute missing usage per team-game ---
+        records = []
+        for team_id in team_game_dates["team_id"].unique():
+            team_df = team_game_dates[team_game_dates["team_id"] == team_id]
+            team_appearances = player_appearances[
+                player_appearances["team_id"] == team_id
+            ]
+            team_usage = player_usage[player_usage["team_id"] == team_id]
+
+            for _, row in team_df.iterrows():
+                gdate = row["game_date"]
+                cutoff = gdate - pd.Timedelta(days=ROSTER_LOOKBACK)
+
+                # Baseline roster: players who played for this team
+                # between cutoff and gdate (exclusive of gdate itself)
+                baseline_mask = (
+                    (team_appearances["game_date"] >= cutoff)
+                    & (team_appearances["game_date"] < gdate)
+                )
+                baseline_roster = set(
+                    team_appearances.loc[baseline_mask, "player_id"]
+                )
+
+                # Actual roster for this game
+                actual = actual_rosters.get((team_id, gdate), set())
+
+                # Missing = baseline − actual
+                missing = baseline_roster - actual
+
+                if not missing:
+                    records.append({
+                        "team_id": team_id,
+                        "game_date": gdate,
+                        "missing_team_usage": 0.0,
+                    })
+                    continue
+
+                # Sum usage_rate_ewma_long of missing players
+                # Use their most recent value before gdate
+                missing_usage = 0.0
+                for pid in missing:
+                    pid_usage = team_usage[
+                        (team_usage["player_id"] == pid)
+                        & (team_usage["game_date"] <= gdate)
+                    ]
+                    if not pid_usage.empty:
+                        latest = pid_usage.sort_values("game_date").iloc[-1]
+                        val = latest["usage_rate_ewma_long"]
+                        if pd.notna(val):
+                            missing_usage += val
+
+                records.append({
+                    "team_id": team_id,
+                    "game_date": gdate,
+                    "missing_team_usage": round(missing_usage, 6),
+                })
+
+        if records:
+            mtu_df = pd.DataFrame(records)
+            df = df.merge(mtu_df, on=["team_id", "game_date"], how="left")
+        else:
+            df["missing_team_usage"] = 0.0
+
+        # Dummy rows and unmatched rows → 0.0
+        df["missing_team_usage"] = df["missing_team_usage"].fillna(0.0)
+
+        nonzero = (df["missing_team_usage"] > 0).sum()
+        print(f"  Added missing_team_usage ({nonzero:,} rows with non-zero value).")
+        return df
+
+    # ------------------------------------------------------------------
     # 4. Build & Persist
     # ------------------------------------------------------------------
 
@@ -403,15 +538,19 @@ class FeatureEngineer:
         df = self.load_raw_data()
 
         # --- Rolling production metrics ---
-        print("\n[1/3] Computing rolling production metrics...")
+        print("\n[1/4] Computing rolling production metrics...")
         df = self.add_ewma_features(df)
         df = self.add_rolling_variance(df)
 
         # --- Contextual & matchup metrics ---
-        print("\n[2/3] Computing contextual and matchup metrics...")
+        print("\n[2/4] Computing contextual and matchup metrics...")
         df = self.add_rest_days(df)
         df = self.add_team_pace(df)
         df = self.add_dvp(df)
+
+        # --- Injury awareness ---
+        print("\n[3/4] Computing WOWY missing team usage...")
+        df = self.add_missing_team_usage(df)
 
         # --- Drop rows with NaN from rolling windows ---
         # The mandatory shift(1) creates NaN for a player's first game(s).
@@ -438,7 +577,7 @@ class FeatureEngineer:
         )
 
         # --- Persist to feature_store table ---
-        print("\n[3/3] Writing to feature_store table...")
+        print("\n[4/4] Writing to feature_store table...")
         self._persist(df)
 
         print("\n✓ Feature Store built successfully.")

@@ -1,7 +1,7 @@
 import time
 import pandas as pd
 from tenacity import retry, stop_after_attempt, wait_exponential
-from nba_api.stats.endpoints import playergamelogs
+from nba_api.stats.endpoints import playergamelogs, playerindex
 
 def parse_minutes(min_val):
     """
@@ -91,3 +91,74 @@ class NBAClient:
         # Only keep the columns that actually exist in the fetched DataFrame
         existing_cols = [c for c in target_columns if c in df.columns]
         return df[existing_cols]
+
+    # ------------------------------------------------------------------
+    # Player Positions (bulk via PlayerIndex)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def map_broad_position(raw: str) -> str:
+        """
+        Maps PlayerIndex position codes to broad G/F/C categories.
+        Priority: Center > Forward > Guard (closest-to-basket heuristic).
+
+        Examples:
+            'G'   → 'G'
+            'F'   → 'F'
+            'C'   → 'C'
+            'C-F' → 'C'
+            'F-C' → 'C'
+            'G-F' → 'F'
+            'F-G' → 'F'
+        """
+        raw = (raw or "").strip().upper()
+        if "C" in raw:
+            return "C"
+        if "F" in raw:
+            return "F"
+        if "G" in raw:
+            return "G"
+        return "UNKNOWN"
+
+    @retry(
+        wait=wait_exponential(multiplier=2, min=2, max=10),
+        stop=stop_after_attempt(3),
+        reraise=True,
+    )
+    def _fetch_player_index(self, season: str) -> pd.DataFrame:
+        """Fetches PlayerIndex for one season with retry."""
+        pi = playerindex.PlayerIndex(season=season)
+        return pi.get_data_frames()[0]
+
+    def fetch_player_positions(self) -> pd.DataFrame:
+        """
+        Fetches player positions for all configured seasons using
+        PlayerIndex. Returns deduplicated DataFrame with
+        columns: player_id, player_name, position_raw, position.
+        """
+        all_dfs = []
+        for season in self.seasons:
+            try:
+                df = self._fetch_player_index(season)
+                # PlayerIndex uses PERSON_ID, PLAYER_FIRST_NAME + PLAYER_LAST_NAME, POSITION
+                df["PLAYER_NAME"] = df["PLAYER_FIRST_NAME"] + " " + df["PLAYER_LAST_NAME"]
+                all_dfs.append(
+                    df[["PERSON_ID", "PLAYER_NAME", "POSITION"]].copy()
+                )
+                print(f"  Fetched {len(df)} player positions for {season}.")
+            except Exception as e:
+                print(f"  Failed to fetch positions for {season}: {e}")
+
+            if season != self.seasons[-1]:
+                time.sleep(2)
+
+        if not all_dfs:
+            return pd.DataFrame(columns=["player_id", "player_name", "position_raw", "position"])
+
+        combined = pd.concat(all_dfs, ignore_index=True)
+        combined = combined.drop_duplicates(subset="PERSON_ID", keep="last")
+        combined.columns = ["player_id", "player_name", "position_raw"]
+        combined["position"] = combined["position_raw"].apply(self.map_broad_position)
+
+        print(f"  Total unique players with positions: {len(combined):,}")
+        return combined
